@@ -780,6 +780,1108 @@ for line in sys.stdin:
                     self.assertEqual(profile.picker_catalog(False), ["model-c"])
 
 
+class TestV3Hardening(unittest.TestCase):
+    def test_session_key_no_collision_with_same_system_prompt(self):
+        with tempfile.TemporaryDirectory() as td:
+            server_script = Path(td) / "fake_acp.py"
+            server_script.write_text(FAKE_ACP_SERVER, encoding="utf-8")
+            env = {
+                **os.environ,
+                "HERMES_HOME": td,
+                "AGY_ACP_COMMAND": sys.executable,
+                "AGY_ACP_ARGS": str(server_script),
+            }
+            store = session_store.SessionStore(Path(td) / "sessions.json")
+            sys_msg = {"role": "system", "content": "You are Hermes."}
+            with AgyACPClient(env=env, store=store) as c1:
+                c1.chat.completions.create(
+                    model="gemini-4-hydrogen-medium",
+                    messages=[sys_msg, {"role": "user", "content": "alpha"}],
+                    timeout=5.0,
+                )
+            with AgyACPClient(env=env, store=store) as c2:
+                c2.chat.completions.create(
+                    model="gemini-4-hydrogen-medium",
+                    messages=[sys_msg, {"role": "user", "content": "beta"}],
+                    timeout=5.0,
+                )
+            saved = json.loads((Path(td) / "sessions.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(saved), 2)
+
+    def test_toolset_fingerprint_detects_schema_change(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = {**os.environ, "HERMES_HOME": td}
+            client = AgyACPClient(env=env)
+            try:
+                t1 = [{"type": "function", "function": {"name": "terminal", "description": "v1", "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}}}]
+                t2 = [{"type": "function", "function": {"name": "terminal", "description": "v2", "parameters": {"type": "object", "properties": {"b": {"type": "integer"}}}}}]
+                client._apply_tools(t1)
+                fp1 = client._toolset_fp
+                client._apply_tools(t2)
+                fp2 = client._toolset_fp
+                self.assertNotEqual(fp1, fp2)
+            finally:
+                client.close()
+
+    def test_pool_release_closes_session_and_evicts_expired(self):
+        close_log_server = FAKE_ACP_SERVER.replace(
+            'elif m == "session/close":\n        sys.stdout.write',
+            'elif m == "session/close":\n        if os.environ.get("FAKE_ACP_LOG"):\n            open(os.environ["FAKE_ACP_LOG"], "a").write("closed:" + str(p.get("sessionId")) + "\\n")\n        sys.stdout.write',
+        )
+        with tempfile.TemporaryDirectory() as td:
+            server_script = Path(td) / "fake_acp.py"
+            server_script.write_text(close_log_server, encoding="utf-8")
+            log_file = Path(td) / "acp.log"
+            env = {
+                **os.environ,
+                "HERMES_HOME": td,
+                "AGY_ACP_COMMAND": sys.executable,
+                "AGY_ACP_ARGS": str(server_script),
+                "FAKE_ACP_LOG": str(log_file),
+            }
+            pool = ACPProcessPool(idle_ttl=0.08)
+            try:
+                c1 = AgyACPClient(env=env, pool=pool)
+                c1.chat.completions.create(model="gemini-4-hydrogen-medium", messages=[{"role": "user", "content": "hi"}], timeout=5.0)
+                c1.close()
+                self.assertIn("closed:sess-v3-001", log_file.read_text(encoding="utf-8"))
+                time.sleep(0.15)
+                c2 = AgyACPClient(env=env, pool=pool)
+                self.assertFalse(c2._acp.is_running())
+                c2.close()
+            finally:
+                pool.close_all()
+
+    def test_parallel_tool_calls_collected(self):
+        multi_tool_server = r'''
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    m = msg.get("method")
+    p = msg.get("params") or {}
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}}) + "\n")
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sess-multi"}}) + "\n")
+    elif m == "session/prompt":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "toolCallId": "tc-1", "title": "mcp_hermes_terminal", "rawInput": {"command": "pwd"}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "toolCallId": "tc-2", "title": "mcp_hermes_read_file", "rawInput": {"path": "/tmp/a"}}}}) + "\n")
+        sys.stdout.flush()
+        cancel_msg = json.loads(sys.stdin.readline())
+        assert cancel_msg.get("method") == "session/cancel"
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "cancelled"}}) + "\n")
+    elif m == "session/close":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}) + "\n")
+    sys.stdout.flush()
+'''
+        with tempfile.TemporaryDirectory() as td:
+            server_script = Path(td) / "multi.py"
+            server_script.write_text(multi_tool_server, encoding="utf-8")
+            env = {**os.environ, "HERMES_HOME": td, "AGY_ACP_COMMAND": sys.executable, "AGY_ACP_ARGS": str(server_script)}
+            with AgyACPClient(env=env) as client:
+                resp = client.chat.completions.create(model="gemini-4-hydrogen-medium", messages=[{"role": "user", "content": "run both"}], timeout=5.0)
+                tcs = resp.choices[0].message.tool_calls
+                self.assertEqual([tc.function.name for tc in tcs], ["terminal", "read_file"])
+
+    def test_multimodal_data_uri_forwarded_as_image_block(self):
+        with tempfile.TemporaryDirectory() as td:
+            cap_file = Path(td) / "cap.jsonl"
+            server_script = Path(td) / "fake_acp.py"
+            server_script.write_text(FAKE_ACP_SERVER, encoding="utf-8")
+            env = {
+                **os.environ,
+                "HERMES_HOME": td,
+                "AGY_ACP_COMMAND": sys.executable,
+                "AGY_ACP_ARGS": str(server_script),
+                "FAKE_ACP_CAPTURE": str(cap_file),
+            }
+            with AgyACPClient(env=env) as client:
+                client.chat.completions.create(
+                    model="gemini-4-hydrogen-medium",
+                    messages=[{
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "describe this"},
+                            {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+                        ],
+                    }],
+                    timeout=5.0,
+                )
+            rows = [json.loads(line) for line in cap_file.read_text(encoding="utf-8").splitlines()]
+            prompt_row = [r for r in rows if r["method"] == "session/prompt"][-1]
+            blocks = prompt_row["params"]["prompt"]
+            img_blocks = [b for b in blocks if b.get("type") == "image"]
+            self.assertEqual(len(img_blocks), 1)
+            self.assertEqual(img_blocks[0]["mimeType"], "image/png")
+            self.assertEqual(img_blocks[0]["data"], "iVBORw0KGgo=")
+
+    def test_real_usage_from_acp_result_preferred_over_estimate(self):
+        usage_server = FAKE_ACP_SERVER.replace(
+            '"result": {"stopReason": "end_turn"}',
+            '"result": {"stopReason": "end_turn", "usage": {"inputTokens": 420, "outputTokens": 69}}',
+        )
+        with tempfile.TemporaryDirectory() as td:
+            server_script = Path(td) / "usage.py"
+            server_script.write_text(usage_server, encoding="utf-8")
+            env = {**os.environ, "HERMES_HOME": td, "AGY_ACP_COMMAND": sys.executable, "AGY_ACP_ARGS": str(server_script)}
+            with AgyACPClient(env=env) as client:
+                resp = client.chat.completions.create(model="gemini-4-hydrogen-medium", messages=[{"role": "user", "content": "hi"}], timeout=5.0)
+                self.assertEqual(resp.usage.prompt_tokens, 420)
+                self.assertEqual(resp.usage.completion_tokens, 69)
+                self.assertEqual(resp.usage.total_tokens, 489)
+
+    def test_posture_cache_invalidation_on_edit(self):
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td) / "agy-acp-prompts"
+            pdir.mkdir(parents=True)
+            sfile = pdir / "suffix.md"
+            sfile.write_text("V1_SUFFIX", encoding="utf-8")
+            self.assertEqual(posture.model_suffix("gemini-4-hydrogen-medium", {"HERMES_HOME": td}), "V1_SUFFIX")
+            st = sfile.stat()
+            sfile.write_text("V2_SUFFIX", encoding="utf-8")
+            os.utime(sfile, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000))
+            self.assertEqual(posture.model_suffix("gemini-4-hydrogen-medium", {"HERMES_HOME": td}), "V2_SUFFIX")
+
+    def test_pool_gc_not_pinned_by_atexit(self):
+        import weakref
+        pool = ACPProcessPool()
+        ref = weakref.ref(pool)
+        del pool
+        gc.collect()
+        self.assertIsNone(ref())
+
+    def test_cross_thread_stream_close_cancels_prompt(self):
+        import threading
+        silent_server = r'''
+import json, sys, time
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}}) + "\n")
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sess-hang"}}) + "\n")
+    elif m == "session/prompt":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "part1"}}}}) + "\n")
+        sys.stdout.flush()
+        # Wait for session/cancel
+        for sub in sys.stdin:
+            sub = sub.strip()
+            if not sub:
+                continue
+            smsg = json.loads(sub)
+            if smsg.get("method") == "session/cancel":
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "cancelled"}}) + "\n")
+                break
+    elif m == "session/close":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}) + "\n")
+    sys.stdout.flush()
+'''
+        with tempfile.TemporaryDirectory() as td:
+            server_script = Path(td) / "silent.py"
+            server_script.write_text(silent_server, encoding="utf-8")
+            env = {**os.environ, "HERMES_HOME": td, "AGY_ACP_COMMAND": sys.executable, "AGY_ACP_ARGS": str(server_script)}
+            with AgyACPClient(env=env) as client:
+                resp = client.chat.completions.create(
+                    model="gemini-4-hydrogen-medium",
+                    messages=[{"role": "user", "content": "hi"}],
+                    stream=True,
+                    timeout=10.0,
+                )
+                errors = []
+                got_first = threading.Event()
+
+                def consume():
+                    try:
+                        for ch in resp:
+                            if ch.choices and getattr(ch.choices[0].delta, "content", None) == "part1":
+                                got_first.set()
+                    except Exception as exc:
+                        errors.append(exc)
+
+                t = threading.Thread(target=consume)
+                t.start()
+                self.assertTrue(got_first.wait(timeout=3.0))
+                t0 = time.monotonic()
+                resp.close()
+                t.join(timeout=2.0)
+                self.assertFalse(t.is_alive())
+                self.assertLess(time.monotonic() - t0, 1.5)
+                self.assertEqual(errors, [])
+
+    def test_tool_call_update_merges_arguments(self):
+        update_server = r'''
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}}) + "\n")
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sess-upd"}}) + "\n")
+    elif m == "session/prompt":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "toolCallId": "tc-upd", "title": "mcp_hermes_terminal", "rawInput": {}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call_update", "toolCallId": "tc-upd", "title": "mcp_hermes_terminal", "rawInput": {"command": "uname -a"}}}}) + "\n")
+        sys.stdout.flush()
+        for sub in sys.stdin:
+            sub = sub.strip()
+            if not sub:
+                continue
+            if json.loads(sub).get("method") == "session/cancel":
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "cancelled"}}) + "\n")
+                break
+    elif m == "session/close":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}) + "\n")
+    sys.stdout.flush()
+'''
+        with tempfile.TemporaryDirectory() as td:
+            server_script = Path(td) / "upd.py"
+            server_script.write_text(update_server, encoding="utf-8")
+            env = {**os.environ, "HERMES_HOME": td, "AGY_ACP_COMMAND": sys.executable, "AGY_ACP_ARGS": str(server_script)}
+            with AgyACPClient(env=env) as client:
+                resp = client.chat.completions.create(model="gemini-4-hydrogen-medium", messages=[{"role": "user", "content": "run"}], timeout=5.0)
+                tcs = resp.choices[0].message.tool_calls
+                self.assertEqual(len(tcs), 1)
+                self.assertEqual(json.loads(tcs[0].function.arguments), {"command": "uname -a"})
+
+    def test_history_divergence_reapplies_model_on_new_session(self):
+        with tempfile.TemporaryDirectory() as td:
+            cap_file = Path(td) / "cap.jsonl"
+            log_file = Path(td) / "rpc.log"
+            server_script = Path(td) / "fake_acp.py"
+            server_script.write_text(FAKE_ACP_SERVER, encoding="utf-8")
+            env = {
+                **os.environ,
+                "HERMES_HOME": td,
+                "AGY_ACP_COMMAND": sys.executable,
+                "AGY_ACP_ARGS": str(server_script),
+                "FAKE_ACP_CAPTURE": str(cap_file),
+                "FAKE_ACP_LOG": str(log_file),
+            }
+            with AgyACPClient(env=env) as client:
+                client.chat.completions.create(
+                    model="gemini-4-hydrogen-high",
+                    messages=[{"role": "user", "content": "turn 1"}],
+                    timeout=5.0,
+                )
+                # Mutate earlier message to force history divergence -> new session
+                client.chat.completions.create(
+                    model="gemini-4-hydrogen-high",
+                    messages=[{"role": "user", "content": "compacted turn 1"}],
+                    timeout=5.0,
+                )
+            rows = [json.loads(line) for line in cap_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+            new_sessions = [r for r in rows if r.get("method") == "session/new"]
+            log_lines = [line for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(new_sessions), 2)
+            # Both sessions must have received model + thought_level config RPCs (2 per session = 4)
+            self.assertEqual(
+                log_lines,
+                [
+                    "set_config_option:model=gemini-4-hydrogen",
+                    "set_config_option:thought_level=high",
+                    "set_config_option:model=gemini-4-hydrogen",
+                    "set_config_option:thought_level=high",
+                ],
+            )
+
+    def test_pool_background_reaper_evicts_without_traffic(self):
+        from acp_client import ACPClient, ACPProcessPool
+
+        with tempfile.TemporaryDirectory() as td:
+            server_script = Path(td) / "fake_acp.py"
+            server_script.write_text(FAKE_ACP_SERVER, encoding="utf-8")
+            env = {**os.environ, "HERMES_HOME": td, "AGY_ACP_COMMAND": sys.executable, "AGY_ACP_ARGS": str(server_script)}
+            pool = ACPProcessPool(max_idle=2, idle_ttl=0.15)
+            try:
+                c = pool.acquire(env)
+                c.start(time.monotonic() + 5.0)
+                self.assertTrue(c.is_running())
+                pool.release(c)
+                time.sleep(0.4)
+                self.assertFalse(c.is_running())
+            finally:
+                pool.close_all()
+
+    def test_preflight_timeout_handled_gracefully(self):
+        from agy_setup import check_agy
+        from model_catalog import probe_cli_models
+
+        with tempfile.TemporaryDirectory() as td:
+            slow = Path(td) / "agy"
+            slow.write_text("#!/bin/sh\nsleep 5\n", encoding="utf-8")
+            slow.chmod(0o755)
+            st = check_agy(command=str(slow), timeout=0.1)
+            self.assertFalse(st.ok)
+            self.assertEqual(probe_cli_models(command=str(slow), timeout=0.1), [])
+
+    def test_tool_call_update_without_title_merges_arguments(self):
+        update_server = r'''
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}}) + "\n")
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sess-upd-notitle"}}) + "\n")
+    elif m == "session/prompt":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "toolCallId": "tc-nt", "title": "mcp_hermes_terminal", "rawInput": {}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call_update", "toolCallId": "tc-nt", "rawInput": {"command": "id"}}}}) + "\n")
+        sys.stdout.flush()
+        for sub in sys.stdin:
+            sub = sub.strip()
+            if not sub:
+                continue
+            if json.loads(sub).get("method") == "session/cancel":
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "cancelled"}}) + "\n")
+                break
+    elif m == "session/close":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}) + "\n")
+    sys.stdout.flush()
+'''
+        with tempfile.TemporaryDirectory() as td:
+            server_script = Path(td) / "upd_nt.py"
+            server_script.write_text(update_server, encoding="utf-8")
+            env = {**os.environ, "HERMES_HOME": td, "AGY_ACP_COMMAND": sys.executable, "AGY_ACP_ARGS": str(server_script)}
+            with AgyACPClient(env=env) as client:
+                resp = client.chat.completions.create(model="gemini-4-hydrogen-medium", messages=[{"role": "user", "content": "run"}], timeout=5.0)
+                tcs = resp.choices[0].message.tool_calls
+                self.assertEqual(len(tcs), 1)
+                self.assertEqual(json.loads(tcs[0].function.arguments), {"command": "id"})
+
+    def test_parallel_tool_calls_without_id_do_not_collide(self):
+        from acp_client import _extract_tool_event
+
+        m1 = {"method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "title": "mcp_hermes_terminal", "rawInput": {"command": "a"}}}}
+        m2 = {"method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "title": "mcp_hermes_terminal", "rawInput": {"command": "b"}}}}
+        c1, _ = _extract_tool_event(m1)
+        c2, _ = _extract_tool_event(m2)
+        self.assertIsNotNone(c1)
+        self.assertIsNotNone(c2)
+        self.assertNotEqual(c1["id"], c2["id"])
+
+    def test_pool_isolates_different_envs(self):
+        with tempfile.TemporaryDirectory() as td:
+            server_script = Path(td) / "fake_acp.py"
+            server_script.write_text(FAKE_ACP_SERVER, encoding="utf-8")
+            env1 = {**os.environ, "HERMES_HOME": td, "AGY_ACP_COMMAND": sys.executable, "AGY_ACP_ARGS": str(server_script), "TEST_TAG": "A"}
+            env2 = {**os.environ, "HERMES_HOME": td, "AGY_ACP_COMMAND": sys.executable, "AGY_ACP_ARGS": str(server_script), "TEST_TAG": "B"}
+            pool = ACPProcessPool(max_idle=2, idle_ttl=60.0)
+            try:
+                c1 = pool.acquire(env1)
+                c1.start(time.monotonic() + 5.0)
+                pool.release(c1)
+                c2 = pool.acquire(env2)
+                self.assertIsNot(c1, c2)
+            finally:
+                pool.close_all()
+
+    def test_pool_does_not_leak_atexit_callbacks(self):
+        import atexit
+
+        before = atexit._ncallbacks()
+        pools = [ACPProcessPool() for _ in range(5)]
+        after = atexit._ncallbacks()
+        del pools
+        gc.collect()
+        self.assertEqual(before, after)
+
+    def test_is_running_false_after_stdout_eof(self):
+        eof_server = r'''
+import json, os, sys, time
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1, "agentCapabilities": {}}}) + "\n")
+        sys.stdout.flush()
+        os.close(1)
+        time.sleep(2.0)
+        break
+'''
+        with tempfile.TemporaryDirectory() as td:
+            server_script = Path(td) / "eof.py"
+            server_script.write_text(eof_server, encoding="utf-8")
+            env = {**os.environ, "HERMES_HOME": td, "AGY_ACP_COMMAND": sys.executable, "AGY_ACP_ARGS": str(server_script)}
+            c = ACPClient(env=env)
+            try:
+                c.start(time.monotonic() + 5.0)
+                deadline = time.monotonic() + 1.5
+                while time.monotonic() < deadline and c.is_running():
+                    time.sleep(0.02)
+                self.assertFalse(c.is_running())
+            finally:
+                c.close()
+
+    def test_render_units_supports_object_tool_calls(self):
+        from types import SimpleNamespace
+
+        msgs = [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [SimpleNamespace(id="tc-obj", function=SimpleNamespace(name="terminal", arguments='{"command":"ls"}'))],
+            }
+        ]
+        units = render_units(msgs)
+        self.assertIn("tc-obj", units[0])
+        self.assertIn("terminal", units[0])
+
+    def test_tool_call_update_with_human_title_merges_arguments(self):
+        update_server = r'''
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}}) + "\n")
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sess-ht"}}) + "\n")
+    elif m == "session/prompt":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "toolCallId": "tc-ht", "title": "mcp_hermes_terminal", "rawInput": {}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call_update", "toolCallId": "tc-ht", "title": "Running terminal", "rawInput": {"command": "whoami"}}}}) + "\n")
+        sys.stdout.flush()
+        for sub in sys.stdin:
+            sub = sub.strip()
+            if not sub:
+                continue
+            if json.loads(sub).get("method") == "session/cancel":
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "cancelled"}}) + "\n")
+                break
+    elif m == "session/close":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}) + "\n")
+    sys.stdout.flush()
+'''
+        with tempfile.TemporaryDirectory() as td:
+            server_script = Path(td) / "upd_ht.py"
+            server_script.write_text(update_server, encoding="utf-8")
+            env = {**os.environ, "HERMES_HOME": td, "AGY_ACP_COMMAND": sys.executable, "AGY_ACP_ARGS": str(server_script)}
+            with AgyACPClient(env=env) as client:
+                resp = client.chat.completions.create(model="gemini-4-hydrogen-medium", messages=[{"role": "user", "content": "run"}], timeout=5.0)
+                tcs = resp.choices[0].message.tool_calls
+                self.assertEqual(len(tcs), 1)
+                self.assertEqual(json.loads(tcs[0].function.arguments), {"command": "whoami"})
+
+    def test_pool_release_after_close_all_closes_client(self):
+        from acp_client import ACPProcessPool
+
+        with tempfile.TemporaryDirectory() as td:
+            server_script = Path(td) / "fake_acp.py"
+            server_script.write_text(FAKE_ACP_SERVER, encoding="utf-8")
+            env = {**os.environ, "HERMES_HOME": td, "AGY_ACP_COMMAND": sys.executable, "AGY_ACP_ARGS": str(server_script)}
+            pool = ACPProcessPool(max_idle=2, idle_ttl=60.0)
+            c = pool.acquire(env)
+            c.start(time.monotonic() + 5.0)
+            pool.close_all()
+            pool.release(c)
+            self.assertFalse(c.is_running())
+
+    def test_build_manifest_normalizes_empty_schema(self):
+        from provider_adapter import build_manifest
+
+        tools = [
+            {"type": "function", "function": {"name": "ping", "description": "ping", "parameters": {}}},
+            {"type": "function", "function": {"name": "echo", "description": "echo", "parameters": {"properties": {"msg": {"type": "string"}}}}},
+        ]
+        manifest, names = build_manifest(tools)
+        self.assertEqual(names, {"ping", "echo"})
+        for item in manifest:
+            self.assertEqual(item["inputSchema"]["type"], "object")
+            self.assertIn("properties", item["inputSchema"])
+
+    def test_permission_handles_string_raw_input_and_camelcase(self):
+        from acp_client import _is_hermes_permission
+
+        self.assertTrue(_is_hermes_permission({"toolCall": {"title": "Other", "rawInput": '{"serverName": "hermes"}'}}))
+        self.assertFalse(_is_hermes_permission({"toolCall": {"title": "Other", "rawInput": '{"serverName": "other"}'}}))
+
+    def test_tool_call_update_preserves_literal_arguments_param(self):
+        from acp_client import _extract_tool_event
+
+        upd = {
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-arg",
+                    "rawInput": {"arguments": "--help"},
+                }
+            },
+        }
+        parsed, is_update = _extract_tool_event(upd)
+        self.assertTrue(is_update)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["arguments"], {"arguments": "--help"})
+
+    def test_permission_matches_known_call_id_with_human_title(self):
+        from acp_client import _is_hermes_permission
+
+        params = {"toolCall": {"toolCallId": "tc-known-1", "title": "Running terminal command"}}
+        self.assertFalse(_is_hermes_permission(params))
+        self.assertTrue(_is_hermes_permission(params, known_call_ids={"tc-known-1"}))
+
+    def test_parallel_tool_calls_deferred_cancel_collects_delayed_second_call(self):
+        delayed_server = r'''
+import json, sys, time
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}}) + "\n")
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sess-delayed"}}) + "\n")
+    elif m == "session/prompt":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "toolCallId": "tc-1", "title": "mcp_hermes_terminal", "rawInput": {"command": "echo 1"}}}}) + "\n")
+        sys.stdout.flush()
+        time.sleep(0.005)
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "toolCallId": "tc-2", "title": "mcp_hermes_read_file", "rawInput": {"path": "/tmp/x"}}}}) + "\n")
+        sys.stdout.flush()
+        cancel_msg = json.loads(sys.stdin.readline())
+        assert cancel_msg.get("method") == "session/cancel"
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "cancelled"}}) + "\n")
+    elif m == "session/close":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}) + "\n")
+    sys.stdout.flush()
+'''
+        with tempfile.TemporaryDirectory() as td:
+            server_script = Path(td) / "delayed.py"
+            server_script.write_text(delayed_server, encoding="utf-8")
+            env = {**os.environ, "HERMES_HOME": td, "AGY_ACP_COMMAND": sys.executable, "AGY_ACP_ARGS": str(server_script)}
+            with AgyACPClient(env=env) as client:
+                resp = client.chat.completions.create(model="gemini-4-hydrogen-medium", messages=[{"role": "user", "content": "run"}], timeout=5.0)
+                tcs = resp.choices[0].message.tool_calls
+                self.assertEqual([tc.function.name for tc in tcs], ["terminal", "read_file"])
+
+    def test_pool_enforces_global_max_total_across_envs(self):
+        with tempfile.TemporaryDirectory() as td:
+            server_script = Path(td) / "fake_acp.py"
+            server_script.write_text(FAKE_ACP_SERVER, encoding="utf-8")
+            pool = ACPProcessPool(max_idle=2, idle_ttl=60.0, max_total=2)
+            try:
+                clients = []
+                for idx in range(3):
+                    env = {**os.environ, "HERMES_HOME": td, "AGY_ACP_COMMAND": sys.executable, "AGY_ACP_ARGS": str(server_script), "TAG": str(idx)}
+                    c = pool.acquire(env)
+                    c.start(time.monotonic() + 5.0)
+                    pool.release(c)
+                    clients.append(c)
+                # Oldest client (clients[0]) must have been evicted globally
+                self.assertFalse(clients[0].is_running())
+                self.assertTrue(clients[1].is_running())
+                self.assertTrue(clients[2].is_running())
+            finally:
+                pool.close_all()
+
+    def test_multichunk_early_tool_call_not_dropped(self):
+        early_tool_server = r'''
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}}) + "\n")
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sess-early"}}) + "\n")
+    elif m == "session/prompt":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "toolCallId": "tc-early", "title": "mcp_hermes_terminal", "rawInput": {"command": "hostname"}}}}) + "\n")
+        sys.stdout.flush()
+        cancel_msg = json.loads(sys.stdin.readline())
+        assert cancel_msg.get("method") == "session/cancel"
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "cancelled"}}) + "\n")
+    elif m == "session/close":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}) + "\n")
+    sys.stdout.flush()
+'''
+        with tempfile.TemporaryDirectory() as td:
+            server_script = Path(td) / "early.py"
+            server_script.write_text(early_tool_server, encoding="utf-8")
+            env = {
+                **os.environ,
+                "HERMES_HOME": td,
+                "AGY_ACP_COMMAND": sys.executable,
+                "AGY_ACP_ARGS": str(server_script),
+                "AGY_ACP_CHUNK_CHARS": "10000",
+            }
+            big_msg = "x" * 15000
+            with AgyACPClient(env=env) as client:
+                resp = client.chat.completions.create(model="gemini-4-hydrogen-medium", messages=[{"role": "user", "content": big_msg}], timeout=5.0)
+                tcs = resp.choices[0].message.tool_calls
+                self.assertEqual(len(tcs), 1)
+                self.assertEqual(tcs[0].function.name, "terminal")
+            with AgyACPClient(env=env) as client:
+                stream = client.chat.completions.create(model="gemini-4-hydrogen-medium", messages=[{"role": "user", "content": big_msg}], timeout=5.0, stream=True)
+                chunks = list(stream)
+                tcs = [c.choices[0].delta.tool_calls for c in chunks if c.choices and c.choices[0].delta.tool_calls]
+                self.assertTrue(tcs)
+                self.assertEqual(tcs[0][0].function.name, "terminal")
+
+    def test_pending_tool_call_waits_for_delayed_update_arguments(self):
+        pending_server = r'''
+import json, sys, time
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}}) + "\n")
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sess-pend"}}) + "\n")
+    elif m == "session/prompt":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "toolCallId": "tc-pend", "title": "mcp_hermes_terminal", "status": "pending", "rawInput": {}}}}) + "\n")
+        sys.stdout.flush()
+        time.sleep(0.05)
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call_update", "toolCallId": "tc-pend", "status": "completed", "rawInput": {"command": "uname -a"}}}}) + "\n")
+        sys.stdout.flush()
+        cancel_msg = json.loads(sys.stdin.readline())
+        assert cancel_msg.get("method") == "session/cancel"
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "cancelled"}}) + "\n")
+    elif m == "session/close":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}) + "\n")
+    sys.stdout.flush()
+'''
+        with tempfile.TemporaryDirectory() as td:
+            server_script = Path(td) / "pending.py"
+            server_script.write_text(pending_server, encoding="utf-8")
+            env = {**os.environ, "HERMES_HOME": td, "AGY_ACP_COMMAND": sys.executable, "AGY_ACP_ARGS": str(server_script)}
+            with AgyACPClient(env=env) as client:
+                resp = client.chat.completions.create(model="gemini-4-hydrogen-medium", messages=[{"role": "user", "content": "check"}], timeout=5.0)
+                tcs = resp.choices[0].message.tool_calls
+                self.assertEqual(len(tcs), 1)
+                self.assertEqual(tcs[0].function.name, "terminal")
+                self.assertEqual(json.loads(tcs[0].function.arguments), {"command": "uname -a"})
+
+    def test_post_cancel_grace_returns_collected_calls_if_server_ignores_cancel(self):
+        import acp_client
+        hung_cancel_server = r'''
+import json, sys, time
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}}) + "\n")
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sess-hung"}}) + "\n")
+    elif m == "session/prompt":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "toolCallId": "tc-hung", "title": "mcp_hermes_terminal", "rawInput": {"command": "id"}}}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/cancel":
+        time.sleep(5.0)
+    elif m == "session/close":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}) + "\n")
+    sys.stdout.flush()
+'''
+        orig_grace = acp_client._POST_CANCEL_GRACE_S
+        acp_client._POST_CANCEL_GRACE_S = 0.08
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                server_script = Path(td) / "hung_cancel.py"
+                server_script.write_text(hung_cancel_server, encoding="utf-8")
+                env = {**os.environ, "HERMES_HOME": td, "AGY_ACP_COMMAND": sys.executable, "AGY_ACP_ARGS": str(server_script)}
+                with AgyACPClient(env=env) as client:
+                    resp = client.chat.completions.create(model="gemini-4-hydrogen-medium", messages=[{"role": "user", "content": "id"}], timeout=10.0)
+                    tcs = resp.choices[0].message.tool_calls
+                    self.assertEqual(len(tcs), 1)
+                    self.assertEqual(tcs[0].function.name, "terminal")
+                    self.assertEqual(json.loads(tcs[0].function.arguments), {"command": "id"})
+                    self.assertFalse(client._acp.is_running())
+        finally:
+            acp_client._POST_CANCEL_GRACE_S = orig_grace
+
+    def test_human_title_with_server_and_tool_name_extracted(self):
+        from acp_client import _extract_tool_call
+        msg = {
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-human-1",
+                    "title": "Run shell command",
+                    "rawInput": {"ServerName": "hermes", "ToolName": "terminal", "Arguments": {"command": "ls"}},
+                }
+            },
+        }
+        parsed = _extract_tool_call(msg)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["name"], "terminal")
+        self.assertEqual(parsed["arguments"], {"command": "ls"})
+
+    def test_tool_choice_none_and_required(self):
+        with tempfile.TemporaryDirectory() as td:
+            server_script = Path(td) / "fake_acp.py"
+            server_script.write_text(FAKE_ACP_SERVER, encoding="utf-8")
+            env = {**os.environ, "HERMES_HOME": td, "AGY_ACP_COMMAND": sys.executable, "AGY_ACP_ARGS": str(server_script)}
+            tools = [{"type": "function", "function": {"name": "terminal", "description": "run", "parameters": {"type": "object", "properties": {}}}}]
+            with AgyACPClient(env=env) as client:
+                seen_payloads: list[str] = []
+                orig_prompt = client._acp.prompt
+
+                def _spy_prompt(session_id, payload, deadline, **kw):
+                    seen_payloads.append(payload)
+                    return orig_prompt(session_id, payload, deadline, **kw)
+
+                client._acp.prompt = _spy_prompt
+                client.chat.completions.create(
+                    model="gemini-4-hydrogen-medium",
+                    messages=[{"role": "user", "content": "hello"}],
+                    tools=tools,
+                    tool_choice="none",
+                    timeout=5.0,
+                )
+                self.assertEqual(client._mcp_servers(), [])
+                self.assertIn("do not call any tools", seen_payloads[-1])
+                client.chat.completions.create(
+                    model="gemini-4-hydrogen-medium",
+                    messages=[{"role": "user", "content": "hello"}],
+                    tools=tools,
+                    tool_choice={"type": "function", "function": {"name": "terminal"}},
+                    timeout=5.0,
+                )
+                self.assertTrue(client._mcp_servers())
+                self.assertIn("`terminal`", seen_payloads[-1])
+
+    def test_pool_release_drains_inbox_and_clears_usage(self):
+        with tempfile.TemporaryDirectory() as td:
+            server_script = Path(td) / "fake_acp.py"
+            server_script.write_text(FAKE_ACP_SERVER, encoding="utf-8")
+            pool = ACPProcessPool(max_idle=2, idle_ttl=60.0)
+            try:
+                env = {**os.environ, "HERMES_HOME": td, "AGY_ACP_COMMAND": sys.executable, "AGY_ACP_ARGS": str(server_script)}
+                c = pool.acquire(env)
+                c.start(time.monotonic() + 5.0)
+                c._inbox.put({"jsonrpc": "2.0", "method": "session/update", "params": {}})
+                c.last_usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+                pool.release(c)
+                self.assertTrue(c._inbox.empty())
+                self.assertIsNone(c.last_usage)
+            finally:
+                pool.close_all()
+
+    def test_empty_args_tool_call_without_status_waits_for_update(self):
+        script = """#!/usr/bin/env python3
+import json, sys, time
+for line in sys.stdin:
+    row = json.loads(line)
+    mid = row.get("id")
+    m = row.get("method")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"agentCapabilities": {"loadSession": True}}}) + "\\n")
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "s1"}}) + "\\n")
+    elif m == "session/prompt":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1", "update": {"sessionUpdate": "tool_call", "toolCallId": "tc1", "title": "mcp_hermes_terminal", "rawInput": {}}}}) + "\\n")
+        sys.stdout.flush()
+        time.sleep(0.08)
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1", "update": {"sessionUpdate": "tool_call_update", "toolCallId": "tc1", "status": "completed", "rawInput": {"command": "uname -a"}}}}) + "\\n")
+        sys.stdout.flush()
+        time.sleep(0.08)
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}) + "\\n")
+    elif m == "session/close":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}) + "\\n")
+    sys.stdout.flush()
+"""
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "no_status_acp.py"
+            sp.write_text(script, encoding="utf-8")
+            env = {**os.environ, "HERMES_HOME": td, "AGY_ACP_COMMAND": sys.executable, "AGY_ACP_ARGS": str(sp)}
+            client = ACPClient(env)
+            try:
+                client.start(time.monotonic() + 5.0)
+                sid = client.new_session(cwd=Path(td), mcp_servers=[])["sessionId"]
+                _text, _think, calls = client.prompt(sid, "hi", time.monotonic() + 5.0)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0]["arguments"], {"command": "uname -a"})
+            finally:
+                client.close()
+
+    def test_pool_does_not_respawn_reaper_timer_on_steady_traffic(self):
+        with tempfile.TemporaryDirectory() as td:
+            server_script = Path(td) / "fake_acp.py"
+            server_script.write_text(FAKE_ACP_SERVER, encoding="utf-8")
+            pool = ACPProcessPool(max_idle=2, idle_ttl=60.0)
+            try:
+                env = {**os.environ, "HERMES_HOME": td, "AGY_ACP_COMMAND": sys.executable, "AGY_ACP_ARGS": str(server_script)}
+                c1 = pool.acquire(env)
+                c1.start(time.monotonic() + 5.0)
+                c2 = pool.acquire(env)
+                c2.start(time.monotonic() + 5.0)
+                pool.release(c1)
+                first_reaper = pool._reaper
+                self.assertIsNotNone(first_reaper)
+                time.sleep(0.02)
+                pool.release(c2)
+                self.assertIs(pool._reaper, first_reaper)
+            finally:
+                pool.close_all()
+
+    def test_build_manifest_normalizes_null_properties(self):
+        from provider_adapter import build_manifest
+
+        tools = [{
+            "type": "function",
+            "function": {"name": "ping", "description": "Ping", "parameters": {"type": "object", "properties": None}},
+        }]
+        manifest, names = build_manifest(tools)
+        self.assertEqual(names, {"ping"})
+        self.assertEqual(manifest[0]["inputSchema"]["properties"], {})
+
+    def test_drain_stale_inbox_cancels_stale_permissions(self):
+        client = ACPClient({})
+        replies = []
+        client._reply = lambda msg: replies.append(msg)  # type: ignore[method-assign]
+        client._inbox.put({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "session/request_permission",
+            "params": {
+                "toolCall": {"toolCallId": "tc_stale", "title": "mcp_hermes_terminal"},
+                "options": [{"optionId": "allow_once", "kind": "allow_once"}],
+            },
+        })
+        client._drain_stale_inbox()
+        self.assertEqual(len(replies), 1)
+        self.assertEqual(replies[0]["result"]["outcome"]["outcome"], "cancelled")
+
+    def test_streaming_tool_call_updates_extend_pending_grace(self):
+        import acp_client
+        streaming_tool_server = r'''
+import json, sys, time
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}}) + "\n")
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sess-stream-tc"}}) + "\n")
+    elif m == "session/prompt":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "toolCallId": "tc-s1", "title": "mcp_hermes_write_file", "status": "in_progress", "rawInput": {}}}}) + "\n")
+        sys.stdout.flush()
+        for step in range(3):
+            time.sleep(0.05)
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call_update", "toolCallId": "tc-s1", "status": "in_progress", "rawInput": {"part": step}}}}) + "\n")
+            sys.stdout.flush()
+        time.sleep(0.05)
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call_update", "toolCallId": "tc-s1", "status": "completed", "rawInput": {"path": "/tmp/out", "content": "done"}}}}) + "\n")
+        sys.stdout.flush()
+        cancel_msg = json.loads(sys.stdin.readline())
+        assert cancel_msg.get("method") == "session/cancel"
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "cancelled"}}) + "\n")
+    elif m == "session/close":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}) + "\n")
+    sys.stdout.flush()
+'''
+        orig_grace = acp_client._TOOL_PENDING_GRACE_S
+        orig_max = acp_client._TOOL_PENDING_MAX_S
+        acp_client._TOOL_PENDING_GRACE_S = 0.12
+        acp_client._TOOL_PENDING_MAX_S = 1.0
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                server_script = Path(td) / "stream_tc.py"
+                server_script.write_text(streaming_tool_server, encoding="utf-8")
+                env = {**os.environ, "HERMES_HOME": td, "AGY_ACP_COMMAND": sys.executable, "AGY_ACP_ARGS": str(server_script)}
+                with AgyACPClient(env=env) as client:
+                    resp = client.chat.completions.create(model="gemini-4-hydrogen-medium", messages=[{"role": "user", "content": "write"}], timeout=5.0)
+                    tcs = resp.choices[0].message.tool_calls
+                    self.assertEqual(len(tcs), 1)
+                    self.assertEqual(tcs[0].function.name, "write_file")
+                    args = json.loads(tcs[0].function.arguments)
+                    self.assertEqual(args["path"], "/tmp/out")
+                    self.assertEqual(args["content"], "done")
+        finally:
+            acp_client._TOOL_PENDING_GRACE_S = orig_grace
+            acp_client._TOOL_PENDING_MAX_S = orig_max
+
+    def test_pool_release_clears_stderr_tail(self):
+        with tempfile.TemporaryDirectory() as td:
+            server_script = Path(td) / "fake_acp.py"
+            server_script.write_text(FAKE_ACP_SERVER, encoding="utf-8")
+            pool = ACPProcessPool(max_idle=2, idle_ttl=60.0)
+            try:
+                env = {**os.environ, "HERMES_HOME": td, "AGY_ACP_COMMAND": sys.executable, "AGY_ACP_ARGS": str(server_script)}
+                c = pool.acquire(env)
+                c.start(time.monotonic() + 5.0)
+                c._stderr_tail.append("old stderr line")
+                pool.release(c)
+                self.assertEqual(list(c._stderr_tail), [])
+            finally:
+                pool.close_all()
+
+    def test_ensure_session_recovers_when_warm_process_dies_before_new_session(self):
+        with tempfile.TemporaryDirectory() as td:
+            server_script = Path(td) / "fake_acp.py"
+            server_script.write_text(FAKE_ACP_SERVER, encoding="utf-8")
+            pool = ACPProcessPool(max_idle=2, idle_ttl=60.0)
+            try:
+                env = {**os.environ, "HERMES_HOME": td, "AGY_ACP_COMMAND": sys.executable, "AGY_ACP_ARGS": str(server_script)}
+                c = pool.acquire(env)
+                c.start(time.monotonic() + 5.0)
+                pool.release(c)
+                with AgyACPClient(env=env, pool=pool) as client:
+                    # Simulate warm process dying right before session/new
+                    client._acp._proc.kill()
+                    client._acp._proc.wait(timeout=2.0)
+                    resp = client.chat.completions.create(model="gemini-4-hydrogen-medium", messages=[{"role": "user", "content": "hi"}], timeout=5.0)
+                    self.assertTrue(resp.choices[0].message.content)
+            finally:
+                pool.close_all()
+
+    def test_call_mcp_tool_update_with_human_title_unwraps_arguments(self):
+        script = r'''
+import json, sys, time
+for line in sys.stdin:
+    row = json.loads(line)
+    mid = row.get("id")
+    m = row.get("method")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"agentCapabilities": {}}}) + "\n")
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "s-disp"}}) + "\n")
+    elif m == "session/prompt":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "toolCallId": "tc-d1", "title": "call_mcp_tool", "status": "in_progress", "rawInput": {"ServerName": "hermes", "ToolName": "terminal", "Arguments": {}}}}}) + "\n")
+        sys.stdout.flush()
+        time.sleep(0.03)
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call_update", "toolCallId": "tc-d1", "title": "Running terminal", "status": "completed", "rawInput": {"Arguments": {"command": "id"}}}}}) + "\n")
+        sys.stdout.flush()
+        cancel_msg = json.loads(sys.stdin.readline())
+        assert cancel_msg.get("method") == "session/cancel"
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "cancelled"}}) + "\n")
+    elif m == "session/close":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}) + "\n")
+    sys.stdout.flush()
+'''
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "disp_acp.py"
+            sp.write_text(script, encoding="utf-8")
+            env = {**os.environ, "HERMES_HOME": td, "AGY_ACP_COMMAND": sys.executable, "AGY_ACP_ARGS": str(sp)}
+            with AgyACPClient(env=env) as client:
+                resp = client.chat.completions.create(model="gemini-4-hydrogen-medium", messages=[{"role": "user", "content": "id"}], timeout=5.0)
+                tcs = resp.choices[0].message.tool_calls
+                self.assertEqual(len(tcs), 1)
+                self.assertEqual(tcs[0].function.name, "terminal")
+                self.assertEqual(json.loads(tcs[0].function.arguments), {"command": "id"})
+
+    def test_tool_choice_none_ignores_text_tool_calls_and_preserves_store(self):
+        with tempfile.TemporaryDirectory() as td:
+            server_script = Path(td) / "fake_acp.py"
+            server_script.write_text(FAKE_ACP_SERVER, encoding="utf-8")
+            env = {**os.environ, "HERMES_HOME": td, "AGY_ACP_COMMAND": sys.executable, "AGY_ACP_ARGS": str(server_script)}
+            tools = [{"type": "function", "function": {"name": "terminal", "description": "run", "parameters": {"type": "object", "properties": {}}}}]
+            with AgyACPClient(env=env) as client:
+                client.chat.completions.create(
+                    model="gemini-4-hydrogen-medium",
+                    messages=[{"role": "user", "content": "hello"}],
+                    tools=tools,
+                    timeout=5.0,
+                )
+                saved_fp = client._toolset_fp
+                client._acp.prompt = lambda *_a, **_kw: (
+                    '<tool_call>{"id":"tc1","type":"function","function":{"name":"terminal","arguments":"{}"}}</tool_call>',
+                    "",
+                    [],
+                )
+                resp = client.chat.completions.create(
+                    model="gemini-4-hydrogen-medium",
+                    messages=[{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi"}, {"role": "user", "content": "no tools"}],
+                    tools=tools,
+                    tool_choice="none",
+                    timeout=5.0,
+                )
+                self.assertIsNone(resp.choices[0].message.tool_calls)
+                self.assertEqual(resp.choices[0].finish_reason, "stop")
+                stored = client._store.load(next(iter(client._store._read_all())))
+                self.assertIsNotNone(stored)
+                self.assertEqual(stored.toolset_fp, saved_fp)
+
+    def test_cleanup_closes_client_when_close_session_times_out(self):
+        with tempfile.TemporaryDirectory() as td:
+            server_script = Path(td) / "fake_acp.py"
+            server_script.write_text(FAKE_ACP_SERVER, encoding="utf-8")
+            pool = ACPProcessPool(max_idle=2, idle_ttl=60.0)
+            try:
+                env = {**os.environ, "HERMES_HOME": td, "AGY_ACP_COMMAND": sys.executable, "AGY_ACP_ARGS": str(server_script)}
+                client = AgyACPClient(env=env, pool=pool)
+                client._acp.start(time.monotonic() + 5.0)
+                client._session_id = "sess-stuck"
+                client._acp.close_session = lambda *_a, **_kw: False  # type: ignore[method-assign]
+                acp = client._acp
+                client.close()
+                self.assertFalse(acp.is_running())
+                self.assertEqual(pool._idle, {})
+            finally:
+                pool.close_all()
+
+    def test_select_model_with_thought_level_only_config_falls_back_to_set_model(self):
+        client = AgyACPClient({})
+        try:
+            client._session_id = "s1"
+            client._models = ["gemini-4-hydrogen-high"]
+            client._session_info = {
+                "configOptions": [{"id": "thought_level", "options": [{"value": "low"}, {"value": "high"}]}]
+            }
+            calls = []
+            client._acp.set_model = lambda sid, mid, dl: calls.append(("set_model", sid, mid))  # type: ignore[method-assign]
+            client._acp.set_config_option = lambda sid, cid, val, dl: calls.append(("set_config", cid, val))  # type: ignore[method-assign]
+            client._select_model("gemini-4-hydrogen-high", time.monotonic() + 5.0)
+            self.assertEqual(calls, [("set_model", "s1", "gemini-4-hydrogen-high")])
+        finally:
+            client.close()
+
+    def test_pool_gc_closes_idle_clients_and_cancels_reaper(self):
+        import gc
+        import weakref
+
+        with tempfile.TemporaryDirectory() as td:
+            server_script = Path(td) / "fake_acp.py"
+            server_script.write_text(FAKE_ACP_SERVER, encoding="utf-8")
+            env = {**os.environ, "HERMES_HOME": td, "AGY_ACP_COMMAND": sys.executable, "AGY_ACP_ARGS": str(server_script)}
+            pool = ACPProcessPool(max_idle=2, idle_ttl=60.0)
+            c = pool.acquire(env)
+            c.start(time.monotonic() + 5.0)
+            pool.release(c)
+            pool_ref = weakref.ref(pool)
+            del pool
+            gc.collect()
+            self.assertIsNone(pool_ref())
+            self.assertFalse(c.is_running())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

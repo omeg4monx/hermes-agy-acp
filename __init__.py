@@ -42,21 +42,24 @@ def _build_profile():
         def invalidate_catalog_cache(self) -> None:
             self._cached_models = None
             self._cached_cred_sig = None
+            self._cached_cmd = None
 
         def discover_models(self, **kwargs):
-            cmd = str(kwargs.get("command") or "agy")
+            cmd = str(kwargs.get("command") or os.environ.get("AGY_ACP_COMMAND") or "agy")
             force_refresh = bool(kwargs.get("force_refresh", False))
             sig = self._cred_signature()
             if (
                 not force_refresh
                 and getattr(self, "_cached_models", None)
                 and getattr(self, "_cached_cred_sig", None) == sig
+                and getattr(self, "_cached_cmd", None) == cmd
             ):
                 return [{"id": s, "label": s} for s in self._cached_models]
             slugs = probe_cli_models(command=cmd)
             if slugs:
                 self._cached_models = list(slugs)
                 self._cached_cred_sig = sig
+                self._cached_cmd = cmd
             return [{"id": s, "label": s} for s in slugs]
 
         def fetch_models(self, **kwargs):
@@ -64,7 +67,7 @@ def _build_profile():
             return [row["id"] for row in rows] if rows else None
 
         def setup_status(self, **kwargs):
-            st = check_agy(command=str(kwargs.get("command") or "agy"))
+            st = check_agy(command=str(kwargs.get("command") or os.environ.get("AGY_ACP_COMMAND") or "agy"))
             return {"ok": st.ok, "version": st.version, "models": st.models, "message": st.message}
 
         def build_api_kwargs_extras(self, **_):

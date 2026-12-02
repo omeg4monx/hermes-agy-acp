@@ -63,7 +63,7 @@ class SessionStore:
         fd, tmp_name = tempfile.mkstemp(dir=self.path.parent, prefix=".sessions.", suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(data, fh, indent=2)
+                json.dump(data, fh, separators=(",", ":"))
             os.replace(tmp_name, self.path)
         except Exception:
             try:

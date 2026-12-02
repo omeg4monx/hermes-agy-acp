@@ -86,7 +86,7 @@ def probe_cli_models(command: str = "agy", timeout: float = 10.0) -> list[str]:
             timeout=timeout,
             check=False,
         )
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         return []
     if proc.returncode != 0:
         return []

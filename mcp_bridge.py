@@ -59,8 +59,11 @@ def main() -> None:
             continue
         resp = handle_request(row, manifest)
         if resp is not None:
-            sys.stdout.write(json.dumps(resp) + "\n")
-            sys.stdout.flush()
+            try:
+                sys.stdout.write(json.dumps(resp) + "\n")
+                sys.stdout.flush()
+            except (BrokenPipeError, OSError):
+                break
 
 
 if __name__ == "__main__":

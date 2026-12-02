@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from model_catalog import parse_agy_models_output
@@ -19,6 +20,13 @@ class PreflightStatus:
     message: str
 
 
+def _run_probe(args: list[str], timeout: float) -> subprocess.CompletedProcess[str] | OSError | subprocess.SubprocessError:
+    try:
+        return subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return exc
+
+
 def check_agy(command: str = "agy", timeout: float = 10.0) -> PreflightStatus:
     exe = shutil.which(command)
     if not exe:
@@ -30,18 +38,21 @@ def check_agy(command: str = "agy", timeout: float = 10.0) -> PreflightStatus:
             models=[],
             message="Binary `agy` not found in PATH. Install Antigravity CLI (1.5.x+) and sign in with `agy`.",
         )
-    try:
-        ver_proc = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=timeout, check=False)
-        version = (ver_proc.stdout or ver_proc.stderr or "").strip().splitlines()[0] if (ver_proc.stdout or ver_proc.stderr) else ""
-    except OSError as exc:
-        return PreflightStatus(False, exe, "", False, [], f"Failed to run `{exe} --version`: {exc}")
 
-    try:
-        acp_proc = subprocess.run([exe, "acp", "--help"], capture_output=True, text=True, timeout=timeout, check=False)
-        acp_ok = acp_proc.returncode == 0
-    except OSError:
-        acp_ok = False
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_ver = pool.submit(_run_probe, [exe, "--version"], timeout)
+        f_acp = pool.submit(_run_probe, [exe, "acp", "--help"], timeout)
+        f_mod = pool.submit(_run_probe, [exe, "models"], timeout)
+        ver_res = f_ver.result()
+        acp_res = f_acp.result()
+        mod_res = f_mod.result()
 
+    if isinstance(ver_res, Exception):
+        return PreflightStatus(False, exe, "", False, [], f"Failed to run `{exe} --version`: {ver_res}")
+    raw_ver = (ver_res.stdout or ver_res.stderr or "").strip()
+    version = raw_ver.splitlines()[0] if raw_ver else ""
+
+    acp_ok = not isinstance(acp_res, Exception) and acp_res.returncode == 0
     if not acp_ok:
         return PreflightStatus(
             ok=False,
@@ -52,12 +63,7 @@ def check_agy(command: str = "agy", timeout: float = 10.0) -> PreflightStatus:
             message=f"`{exe}` ({version or 'unknown'}) does not support `acp`. Upgrade to Antigravity CLI 1.5.x+.",
         )
 
-    try:
-        mod_proc = subprocess.run([exe, "models"], capture_output=True, text=True, timeout=timeout, check=False)
-        models = parse_agy_models_output(mod_proc.stdout) if mod_proc.returncode == 0 else []
-    except OSError:
-        models = []
-
+    models = parse_agy_models_output(mod_res.stdout) if (not isinstance(mod_res, Exception) and mod_res.returncode == 0) else []
     if not models:
         return PreflightStatus(
             ok=False,
