@@ -1,0 +1,20 @@
+name: agy-acp
+kind: model-provider
+version: 3.0.0
+manifest_version: 2
+description: Clean-slate portable Antigravity (agy) ACP bridge — wire-only tool dispatch, selective MCP permissions, session/load persistence, and zero core patches
+author: OMEG4MON
+license: MIT
+tags: [model-provider, google, antigravity, gemini, acp, zw4rt]
+requires_hermes: ">=0.23.5"
+platforms: [linux, macos]
+optional_env:
+  - AGY_ACP_COMMAND
+  - AGY_ACP_ARGS
+  - AGY_ACP_MODEL_PROMPTS
+  - AGY_ACP_DIRECTIVE_MAX
+  - AGY_ACP_CHUNK_CHARS
+external_dependencies:
+  - name: agy
+    check: "agy --version && agy acp --help"
+    install: "Install Antigravity CLI (1.5.x+ with `agy acp`) and sign in by running `agy` once."
